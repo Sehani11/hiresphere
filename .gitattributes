@@ -1,0 +1,8 @@
+# Force LF line endings for shell scripts on all platforms
+*.sh    text eol=lf
+*.pem   binary
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.env   text eol=lf

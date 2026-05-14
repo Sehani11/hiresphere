@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hiresphere-config
+  namespace: hiresphere
+data:
+  PROJECT_ENV: "local"
+  NODE_ENV: "development"
+  AWS_REGION: "us-east-1"
+  DYNAMODB_ENDPOINT: "http://dynamodb-local:8000"
+  # MinIO (local S3 replacement) — used by challenge-service
+  S3_ENDPOINT: "http://minio:9000"
+  SUBMISSIONS_BUCKET: "hiresphere-submissions"
+  # Cognito — ignored when PROJECT_ENV=local; fill in for cloud deployment
+  COGNITO_USER_POOL_ID: ""
+  COGNITO_CLIENT_ID: ""
+  COGNITO_REGION: "us-east-1"
+---
+# For local Kubernetes, secrets are stored here in plain text.
+# In production use AWS SSM / Secrets Manager (see cfn/HOW-TO-DEPLOY.md).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hiresphere-secrets
+  namespace: hiresphere
+type: Opaque
+stringData:
+  # DynamoDB local credentials
+  AWS_ACCESS_KEY_ID: "local"
+  AWS_SECRET_ACCESS_KEY: "local"
+  # MinIO credentials (used by challenge-service for S3-compatible uploads)
+  MINIO_ACCESS_KEY_ID: "minioadmin"
+  MINIO_SECRET_ACCESS_KEY: "minioadmin"
+  JWT_SECRET: "hiresphere-local-k8s-dev-secret"
+  STRIPE_SECRET_KEY: "sk_test_your_stripe_test_key_here"
+  STRIPE_WEBHOOK_SECRET: "whsec_your_webhook_secret_here"

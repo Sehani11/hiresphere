@@ -1,0 +1,25 @@
+# Local dev build — HTTP only, no TLS, uses nginx.local.conf
+FROM node:24-alpine AS frontend-builder
+WORKDIR /app
+COPY frontend/package*.json ./
+RUN npm ci --quiet
+COPY frontend/ ./
+# Remove .env.local so it can't shadow .env.production during cloud builds
+RUN rm -f .env.local
+# Build args exposed to npm (without ENV, ARG values are NOT in process.env for npm)
+ARG VITE_PROJECT_ENV=local
+ARG VITE_API_URL=
+ARG VITE_COGNITO_USER_POOL_ID=
+ARG VITE_COGNITO_CLIENT_ID=
+ARG VITE_COGNITO_REGION=ap-south-1
+ENV VITE_PROJECT_ENV=$VITE_PROJECT_ENV \
+    VITE_API_URL=$VITE_API_URL \
+    VITE_COGNITO_USER_POOL_ID=$VITE_COGNITO_USER_POOL_ID \
+    VITE_COGNITO_CLIENT_ID=$VITE_COGNITO_CLIENT_ID \
+    VITE_COGNITO_REGION=$VITE_COGNITO_REGION
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=frontend-builder /app/dist /usr/share/nginx/html
+COPY docker/nginx/nginx.local.conf /etc/nginx/nginx.conf
+EXPOSE 80

@@ -1,0 +1,674 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  HireSphere — EKS-based stack.
+  Uses Amazon EKS (managed Kubernetes) with a single t3.medium node group,
+  DynamoDB (free tier), Cognito (free tier), ECR, and S3.
+  Worker nodes live in public subnets so they can reach ECR without a NAT Gateway.
+  An NLB is provisioned dynamically by the nginx Ingress Controller (type: LoadBalancer).
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parameters
+# ─────────────────────────────────────────────────────────────────────────────
+Parameters:
+
+  Env:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, prod]
+    Description: Deployment environment label
+
+  ClusterName:
+    Type: String
+    Default: hiresphere-eks
+    Description: EKS cluster name
+
+  KubernetesVersion:
+    Type: String
+    Default: "1.31"
+    Description: EKS control-plane Kubernetes version
+
+  NodeInstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+    Description: >
+      Worker node instance type. t3.medium (4 GB RAM) is enough for
+      the 6 microservices + nginx-gateway + system pods.
+
+  NodeDesiredSize:
+    Type: Number
+    Default: 1
+    Description: Number of worker nodes to run normally
+
+  NodeMinSize:
+    Type: Number
+    Default: 0
+    Description: Minimum nodes (set to 0 so cluster-power.sh can scale down)
+
+  NodeMaxSize:
+    Type: Number
+    Default: 2
+    Description: Maximum nodes for autoscaling headroom
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Resources
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+
+  # ── Networking ──────────────────────────────────────────────────────────────
+  # EKS requires the control plane to attach to subnets in at least 2 AZs.
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub hiresphere-${Env}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub hiresphere-${Env}-igw
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub hiresphere-${Env}-public-a
+        # EKS uses these tags to discover subnets where it can place
+        # public load balancers (nginx-gateway Service type=LoadBalancer).
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: shared
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub hiresphere-${Env}-public-b
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: shared
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref RouteTable
+
+  SubnetBRTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref RouteTable
+
+  # Security group attached to the EKS control plane ENIs.
+  # EKS auto-creates rules to/from the node SG when both are passed
+  # to the cluster + node group, so this can stay minimal.
+  ClusterSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HireSphere EKS control plane
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub hiresphere-${Env}-eks-cluster-sg
+
+  # ── IAM — EKS cluster role ──────────────────────────────────────────────────
+
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub hiresphere-${Env}-eks-cluster-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+
+  # ── IAM — Node group role ───────────────────────────────────────────────────
+  # Pods inherit credentials from the EC2 instance metadata of the node they
+  # run on (same model as our previous k3s setup). Attaching app permissions
+  # here is the simplest path that avoids IRSA / OIDC setup.
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub hiresphere-${Env}-eks-node-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Required by EKS to run kubelet + register the node
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        # VPC CNI plugin (assigns pod IPs from the VPC CIDR)
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        # Pull images from ECR
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:CreateTable
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/hiresphere-${Env}-*
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/hiresphere-${Env}-*/index/*
+        - PolicyName: S3SubmissionsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::hiresphere-${Env}-submissions-${AWS::AccountId}-${AWS::Region}/*
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::hiresphere-${Env}-submissions-${AWS::AccountId}-${AWS::Region}
+        - PolicyName: SSMSecretsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/hiresphere/*
+        - PolicyName: CognitoAdminAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminUpdateUserAttributes
+                  - cognito-idp:AdminGetUser
+                Resource:
+                  - !GetAtt UserPool.Arn
+
+  # ── EKS Cluster ─────────────────────────────────────────────────────────────
+
+  EKSCluster:
+    Type: AWS::EKS::Cluster
+    DependsOn:
+      - IGWAttachment
+    Properties:
+      Name: !Ref ClusterName
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt ClusterRole.Arn
+      ResourcesVpcConfig:
+        SubnetIds:
+          - !Ref PublicSubnetA
+          - !Ref PublicSubnetB
+        SecurityGroupIds:
+          - !Ref ClusterSecurityGroup
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: false
+
+  # ── EKS Managed Node Group ──────────────────────────────────────────────────
+  # Launch template exists solely to set HttpPutResponseHopLimit=2.
+  # EKS nodes default to hop-limit 1, which means containers can't reach the
+  # EC2 instance metadata service (169.254.169.254) to get IAM credentials —
+  # their network packets take an extra hop through the pod veth and are
+  # dropped before reaching IMDS. Hop limit 2 fixes this.
+  NodeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub hiresphere-${Env}-node-lt
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              DeleteOnTermination: true
+
+  NodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref EKSCluster
+      NodegroupName: !Sub hiresphere-${Env}-nodes
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      InstanceTypes:
+        - !Ref NodeInstanceType
+      AmiType: AL2023_x86_64_STANDARD
+      CapacityType: ON_DEMAND
+      LaunchTemplate:
+        Id: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        DesiredSize: !Ref NodeDesiredSize
+        MinSize: !Ref NodeMinSize
+        MaxSize: !Ref NodeMaxSize
+      UpdateConfig:
+        MaxUnavailable: 1
+
+  # ── ECR Repositories ────────────────────────────────────────────────────────
+
+  AuthServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/auth-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  UserServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/user-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  BookingServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/booking-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  ChallengeServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/challenge-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  MessagingServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/messaging-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  PaymentServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hiresphere/payment-service
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  # (NginxRepo removed — the nginx Ingress Controller is pulled from the
+  #  official public registry, not ECR. No custom nginx image is built.)
+
+  # ── Cognito ─────────────────────────────────────────────────────────────────
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub hiresphere-${Env}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: userType
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: hiresphere-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ── DynamoDB Tables ──────────────────────────────────────────────────────────
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # ── S3 — Challenge submissions storage ──────────────────────────────────────
+
+  SubmissionsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub hiresphere-${Env}-submissions-${AWS::AccountId}-${AWS::Region}
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, PUT, POST]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldSubmissions
+            Status: Enabled
+            ExpirationInDays: 365
+      Tags:
+        - Key: Project
+          Value: HireSphere
+
+  ProfilesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-profiles
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: userType
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: userType-index
+          KeySchema:
+            - AttributeName: userType
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  RatingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-ratings
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ratingId
+          AttributeType: S
+        - AttributeName: interviewerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ratingId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: interviewerId-index
+          KeySchema:
+            - AttributeName: interviewerId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  PackagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-packages
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: packageId
+          AttributeType: S
+        - AttributeName: interviewerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: packageId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: interviewerId-index
+          KeySchema:
+            - AttributeName: interviewerId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-sessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: sessionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: sessionId
+          KeyType: HASH
+
+  BookingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-bookings
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: bookingId
+          AttributeType: S
+        - AttributeName: candidateId
+          AttributeType: S
+        - AttributeName: interviewerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: bookingId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: candidateId-index
+          KeySchema:
+            - AttributeName: candidateId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: interviewerId-index
+          KeySchema:
+            - AttributeName: interviewerId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  ChallengesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-challenges
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: challengeId
+          AttributeType: S
+        - AttributeName: candidateId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: challengeId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: candidateId-index
+          KeySchema:
+            - AttributeName: candidateId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  MessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-messages
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: conversationId
+          AttributeType: S
+        - AttributeName: messageId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: conversationId
+          KeyType: HASH
+        - AttributeName: messageId
+          KeyType: RANGE
+
+  ConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-conversations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: otherUserId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: otherUserId
+          KeyType: RANGE
+
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub hiresphere-${Env}-payments
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: paymentId
+          AttributeType: S
+        - AttributeName: bookingId
+          AttributeType: S
+        - AttributeName: candidateId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: paymentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: bookingId-index
+          KeySchema:
+            - AttributeName: bookingId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: candidateId-index
+          KeySchema:
+            - AttributeName: candidateId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Outputs
+# ─────────────────────────────────────────────────────────────────────────────
+Outputs:
+
+  ClusterName:
+    Description: EKS cluster name (use with `aws eks update-kubeconfig`)
+    Value: !Ref EKSCluster
+
+  ClusterEndpoint:
+    Description: EKS API server endpoint
+    Value: !GetAtt EKSCluster.Endpoint
+
+  NodeGroupName:
+    Description: Managed node group name (use to scale nodes for cluster-power.sh)
+    Value: !Ref NodeGroup
+
+  KubeconfigCommand:
+    Description: Run this once locally to point kubectl at the EKS cluster
+    Value: !Sub aws eks update-kubeconfig --name ${EKSCluster} --region ${AWS::Region}
+
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID (use in PRODUCTION_INTEGRATION_GUIDE.md §2)
+    Value: !Ref UserPool
+
+  CognitoClientId:
+    Description: Cognito App Client ID
+    Value: !Ref UserPoolClient
+
+  ECRRegistry:
+    Description: ECR registry base URL
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+
+  SubmissionsBucket:
+    Description: S3 bucket name for challenge submissions
+    Value: !Ref SubmissionsBucket

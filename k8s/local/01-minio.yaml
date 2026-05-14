@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: hiresphere
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:latest
+          args: ["server", "/data", "--console-address", ":9001"]
+          ports:
+            - containerPort: 9000   # S3 API
+            - containerPort: 9001   # Web console
+          env:
+            - name: MINIO_ROOT_USER
+              value: minioadmin
+            - name: MINIO_ROOT_PASSWORD
+              value: minioadmin
+          volumeMounts:
+            - mountPath: /data
+              name: minio-storage
+          readinessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: minio-storage
+          emptyDir: {}    # ephemeral for local dev; use PVC for persistence
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: hiresphere
+spec:
+  selector:
+    app: minio
+  ports:
+    - name: api
+      port: 9000
+      targetPort: 9000
+    - name: console
+      port: 9001
+      targetPort: 9001
+  type: ClusterIP
+---
+# Job that creates the submissions bucket once MinIO is ready
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-init
+  namespace: hiresphere
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: minio/mc:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              sleep 5
+              mc alias set local http://minio:9000 minioadmin minioadmin
+              mc mb --ignore-existing local/hiresphere-submissions
+              mc anonymous set download local/hiresphere-submissions
+              echo "MinIO bucket ready"

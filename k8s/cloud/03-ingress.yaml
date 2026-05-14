@@ -1,0 +1,97 @@
+# ── Nginx Ingress Controller — Ingress resource ───────────────────────────────
+# The nginx Ingress Controller itself is installed by deploy.sh via kubectl
+# apply of the official AWS static manifest into the ingress-nginx namespace.
+# This file only declares the routing rules.
+#
+# Routing:
+#   /api/auth/*        → auth-service:3001
+#   /api/users/*       → user-service:3002
+#   /api/bookings/*    → booking-service:3003
+#   /api/challenges/*  → challenge-service:3004
+#   /api/messages/*    → messaging-service:3005
+#   /api/payments/*    → payment-service:3006
+#   /health            → ingress-nginx default backend (200 OK)
+#
+# The NLB hostname is read from:
+#   kubectl get svc ingress-nginx-controller -n ingress-nginx \
+#     -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hiresphere-ingress
+  namespace: hiresphere
+  annotations:
+    # Use nginx ingress controller (not ALB)
+    kubernetes.io/ingress.class: "nginx"
+    # Strip the /api/<service> prefix before forwarding to the backend.
+    # Each service's routes are written without the prefix (e.g. /signup not /api/auth/signup).
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    # Increase body size for file uploads (challenges, reports)
+    nginx.ingress.kubernetes.io/proxy-body-size: "20m"
+    # Forward real client IP
+    nginx.ingress.kubernetes.io/use-forwarded-headers: "true"
+    # WebSocket support (needed for signaling + messaging ws endpoints)
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # CORS — allow the Amplify frontend and CloudFront API domain
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    nginx.ingress.kubernetes.io/cors-allow-headers: "Authorization, Content-Type, Origin, Accept"
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          # ── auth-service ──────────────────────────────────────────────────
+          - path: /api/auth(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: auth-service
+                port:
+                  number: 3001
+
+          # ── user-service ──────────────────────────────────────────────────
+          - path: /api/users(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: user-service
+                port:
+                  number: 3002
+
+          # ── booking-service ───────────────────────────────────────────────
+          - path: /api/bookings(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: booking-service
+                port:
+                  number: 3003
+
+          # ── challenge-service ─────────────────────────────────────────────
+          - path: /api/challenges(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: challenge-service
+                port:
+                  number: 3004
+
+          # ── messaging-service ─────────────────────────────────────────────
+          - path: /api/messages(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: messaging-service
+                port:
+                  number: 3005
+
+          # ── payment-service ───────────────────────────────────────────────
+          - path: /api/payments(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: payment-service
+                port:
+                  number: 3006
